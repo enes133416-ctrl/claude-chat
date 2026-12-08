@@ -3,7 +3,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "enes133416-ctrl/claude-chat"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HEADER = f"""// ==UserScript==
 // @name         SOXLB Tahmin Paneli (sadece analiz)
 // @namespace    https://github.com/{REPO}

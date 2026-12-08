@@ -270,10 +270,27 @@
     const sym = S.symbol.toLowerCase();
     const url = WS_HOSTS[st.wsHostIdx % WS_HOSTS.length] + `${sym}@depth@100ms/${sym}@aggTrade/${sym}@bookTicker`;
     let ws;
-    try { ws = new WebSocket(url); } catch (e) { st.wsState = 'engellendi'; st.wsHostIdx++; setTimeout(connectWs, 3000); return; }
+    const fallback = () => { st.wsState = 'WS engelli (sayfa güvenliği) → REST yoklama'; pollDepth(); };
+    try { ws = new WebSocket(url); } catch (e) {
+      // Binance sayfasının güvenlik kuralı (CSP) WebSocket'i engelleyebilir -> diğer adresi dene, olmazsa REST
+      st.wsHostIdx++;
+      if (st.wsHostIdx >= WS_HOSTS.length) fallback(); else setTimeout(connectWs, 500);
+      return;
+    }
     st.ws = ws; st.wsState = 'bağlanıyor'; st.book.synced = false; st.book.buffer = [];
-    let opened = false;
-    ws.onopen = () => { opened = true; st.wsState = 'bağlı'; st.wsLast = now(); syncBook(); };
+    let opened = false, failed = false;
+    // CSP engelinde Chrome ne hata fırlatır ne de onclose çağırır: ihlal olayı veya zaman aşımıyla algıla
+    const fail = () => {
+      if (opened || failed) return; failed = true; clearTimeout(openTimer);
+      document.removeEventListener('securitypolicyviolation', onCsp);
+      try { ws.close(); } catch (e) { /* */ }
+      st.wsHostIdx++;
+      if (st.wsHostIdx >= WS_HOSTS.length) fallback(); else setTimeout(connectWs, 300);
+    };
+    const onCsp = (ev) => { if (String(ev.blockedURI || '').startsWith('wss:')) fail(); };
+    document.addEventListener('securitypolicyviolation', onCsp);
+    const openTimer = setTimeout(fail, 8000);
+    ws.onopen = () => { if (failed) return; opened = true; clearTimeout(openTimer); document.removeEventListener('securitypolicyviolation', onCsp); st.wsState = 'bağlı'; st.wsLast = now(); syncBook(); };
     ws.onmessage = (ev) => {
       st.wsLast = now();
       const msg = JSON.parse(ev.data); const d = msg.data || msg; const s = msg.stream || '';
@@ -288,9 +305,10 @@
       }
     };
     ws.onclose = () => {
-      st.wsState = 'koptu, yeniden bağlanıyor'; if (!opened) st.wsHostIdx++;
-      if (st.wsHostIdx >= WS_HOSTS.length * 2 && !opened) { st.wsState = 'WS engelli → REST yoklama'; pollDepth(); return; }
-      setTimeout(connectWs, Math.min(30000, 2000 * (1 + (st.wsHostIdx % 5))));
+      if (failed) return;
+      if (!opened) { fail(); return; }
+      st.wsState = 'koptu, yeniden bağlanıyor';
+      setTimeout(connectWs, 3000);
     };
     ws.onerror = () => { try { ws.close(); } catch (e) { /* */ } };
   }
@@ -325,7 +343,7 @@
     clearTimeout(pollTimer);
     try { (await xhr(`${REST}/aggTrades?symbol=${S.symbol}&limit=60`)).forEach(pushTape); } catch (e) { /* işlem şeridi bu tur atlanır */ }
     try {
-      const snap = await xhr(`${REST}/depth?symbol=${S.symbol}&limit=500`);
+      const snap = await xhr(`${REST}/depth?symbol=${S.symbol}&limit=100`);   // ağırlık 5; 1,5 sn'de bir
       const B = st.book; const t = now();
       const upd = (arr, map, nm) => {
         const seen = new Set();
@@ -336,9 +354,9 @@
       };
       upd(snap.bids, B.bids, 'bid'); upd(snap.asks, B.asks, 'ask'); B.synced = true; st.wsLast = now();
       const bb = Number(snap.bids[0][0]), ba = Number(snap.asks[0][0]); st.lastPrice = (bb + ba) / 2; checkCross(st.lastPrice);
-      if (!S.useWs || st.wsState.startsWith('WS engelli')) st.wsState = 'REST yoklama (3 sn)';
+      st.wsState = S.useWs ? 'WS engelli → REST (1,5 sn)' : 'REST yoklama (1,5 sn)';
     } catch (e) { st.wsState = 'derinlik alınamadı'; }
-    pollTimer = setTimeout(pollDepth, 3000);
+    pollTimer = setTimeout(pollDepth, 1500);
   }
   // ---------------------------------------------------------------- işlem şeridi + derinlik merdiveni
   function pushTape(t) {
