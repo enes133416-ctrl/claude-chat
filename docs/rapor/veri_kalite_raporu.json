@@ -1,0 +1,61 @@
+{
+ "spot_1m_raw": {
+  "rows": 216728,
+  "unit_ok": true,
+  "misaligned": 0,
+  "duplicates": 0,
+  "missing_minutes": 0,
+  "first": "2026-07-07T13:30:00+00:00",
+  "last": "2026-12-05T01:37:00+00:00"
+ },
+ "spot_1m_filled_minutes": 0,
+ "spot_1s_agg": {
+  "rows": 216630,
+  "unit_ok": true,
+  "misaligned": 0,
+  "duplicates": 0,
+  "missing_minutes": 0,
+  "first": "2026-07-07T13:30:00+00:00",
+  "last": "2026-12-04T23:59:00+00:00"
+ },
+ "spot_aggt_agg": {
+  "rows": 182358,
+  "unit_ok": true,
+  "misaligned": 0,
+  "duplicates": 0,
+  "missing_minutes": 34272,
+  "first": "2026-07-07T13:30:00+00:00",
+  "last": "2026-12-04T23:59:00+00:00"
+ },
+ "ref_1m": {
+  "rows": 217538,
+  "unit_ok": true,
+  "misaligned": 0,
+  "duplicates": 0,
+  "missing_minutes": 0,
+  "first": "2026-07-07T00:00:00+00:00",
+  "last": "2026-12-05T01:37:00+00:00"
+ },
+ "fut_1m": {
+  "rows": 216000,
+  "unit_ok": true,
+  "misaligned": 0,
+  "duplicates": 0,
+  "missing_minutes": 0,
+  "first": "2026-07-07T00:00:00+00:00",
+  "last": "2026-12-03T23:59:00+00:00"
+ },
+ "fut_last_minute": "2026-12-03T23:59:00+00:00",
+ "fut_metrics_rows": 43200,
+ "jumps": [
+  {
+   "t": "2026-11-23T13:55:00+00:00",
+   "ret_pct": 5.66
+  }
+ ],
+ "n_jumps": 1,
+ "split_candidates": [],
+ "first": "2026-07-07T13:30:00+00:00",
+ "last": "2026-12-05T01:37:00+00:00",
+ "rows": 216728
+}

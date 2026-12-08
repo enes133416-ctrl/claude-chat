@@ -1,0 +1,89 @@
+name: gunluk-yeniden-egitim
+# Günlük: yeni günün arşiv verisini indir -> eğit -> walk-forward + test -> rapor
+# -> Python=JS eşdeğerlik testi -> yeni model eskisinden iyiyse Releases'a yayınla.
+# Not: Actions canlı veri toplama veya anlık tahmin için KULLANILMAZ (zamanlaması gecikir).
+on:
+  schedule:
+    - cron: "23 9 * * *"     # her gün 09:23 UTC (önceki günün arşivi bu saatte yayınlanmış olur)
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Karşılaştırmadan zorla yayınla"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: retrain
+  cancel-in-progress: false
+env:
+  SYMBOL: SOXLBUSDT
+  FUT_SYMBOL: SOXLUSDT
+  TAG: model-SOXLBUSDT
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: pip install -r requirements.txt
+
+      # İşlenmiş günlük veriler önbellekte tutulur (git'e girmez); yoksa arşivden yeniden oluşturulur
+      - name: Veri önbelleği
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: data-${{ env.SYMBOL }}-${{ github.run_id }}
+          restore-keys: data-${{ env.SYMBOL }}-
+
+      - name: Veri indir (data.binance.vision + data-api.binance.vision)
+        run: python -m quant.download --symbol "$SYMBOL" --fut-symbol "$FUT_SYMBOL"
+      - name: Birleştir + kalite kontrolü
+        run: python -m quant.dataset
+      - name: Sızıntı ve seans testleri
+        run: python -m pytest -q tests/test_leakage.py tests/test_sessions.py
+      - name: Eğit + walk-forward + dokunulmamış test
+        run: python -m quant.train --symbol "$SYMBOL" --fut-symbol "$FUT_SYMBOL"
+      - name: Rapor
+        run: python -m quant.report --dir "artifacts/$SYMBOL"
+      - name: Python = JavaScript eşdeğerliği (yeni modelle, gerçek veriyle)
+        run: python -m pytest -q tests/test_parity.py tests/test_js_unit.py
+
+      - name: Yayındaki modeli indir
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir -p old
+          if gh release download "$TAG" -p model.json.gz -D old --clobber 2>/dev/null; then gunzip -f old/model.json.gz; else echo "yayında model yok"; fi
+      - name: Karşılaştır (yeni daha iyi mi?)
+        run: |
+          FORCE=""; if [ "${{ github.event.inputs.force }}" = "true" ]; then FORCE="--force"; fi
+          OLD=""; if [ -f old/model.json ]; then OLD="--old old/model.json"; fi
+          python -m quant.publish --symbol "$SYMBOL" --fut-symbol "$FUT_SYMBOL" $OLD $FORCE
+      - name: Özet
+        run: |
+          echo "## Yeniden eğitim sonucu" >> "$GITHUB_STEP_SUMMARY"
+          python -c "import json;d=json.load(open('artifacts/$SYMBOL/decision.json'));print('**Yayın:**', 'EVET' if d['publish'] else 'HAYIR', '—', d['reason'])" >> "$GITHUB_STEP_SUMMARY"
+          sed -n '/## Dürüst değerlendirme/,$p' "artifacts/$SYMBOL/report/report.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Releases'a yayınla
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          D="artifacts/$SYMBOL"
+          if ! python -c "import json,sys;sys.exit(0 if json.load(open('$D/decision.json'))['publish'] else 1)"; then echo "Eski model kalıyor"; exit 0; fi
+          gzip -9 -k -f "$D/model.json"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$SYMBOL model" --notes "Otomatik yayınlanan model. Eklenti bu sürümden indirir."
+          gh release upload "$TAG" "$D/model.json.gz" "$D/metrics.json" "$D/decision.json" "$D/report/report.md" "$D/report/"*.png --clobber
+          gh release edit "$TAG" --notes "Son yayın: $(date -u +%F' '%H:%M) UTC — $(python -c "import json;print(json.load(open('$D/decision.json'))['reason'])"). Rapor: report.md"
+      - name: Eğitim çıktıları (30 gün)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: egitim-${{ github.run_id }}
+          path: |
+            artifacts/
+            data/${{ env.SYMBOL }}/quality_report.json
+            data/${{ env.SYMBOL }}/download_status.json
+          retention-days: 30

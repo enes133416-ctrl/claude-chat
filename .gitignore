@@ -1,0 +1,8 @@
+data/
+artifacts/
+__pycache__/
+*.pyc
+.pytest_cache/
+collector/venv/
+collector/data/
+*.zip
