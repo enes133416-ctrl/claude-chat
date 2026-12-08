@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SOXLB Tahmin Paneli (sadece analiz)
 // @namespace    https://github.com/enes133416-ctrl/claude-chat
-// @version      1.1.0
+// @version      1.2.0
 // @description  Binance spot sayfasında 1/5/10/20 dk olasılıksal tahmin paneli. Emir göndermez, API anahtarı istemez.
 // @match        https://www.binance.com/*trade/*
 // @match        https://binance.com/*trade/*
@@ -377,6 +377,8 @@
     alertProb: 0.6, sound: true, desktop: true, useWs: true,
     bookLevels: 15, bookStep: 0.01, bookScale: 'lin',
   };
+  const BOOT_URLS = [`https://raw.githubusercontent.com/${REPO}/main/model/{SYMBOL}/model.json.gz`,
+    `https://raw.githubusercontent.com/${REPO}/claude/amazing-goodall-uy9aen/model/{SYMBOL}/model.json.gz`];
   const REST = 'https://data-api.binance.vision/api/v3';
   const FAPI = 'https://fapi.binance.com/fapi/v1';
   const WS_HOSTS = ['wss://data-stream.binance.vision/stream?streams=', 'wss://stream.binance.com:9443/stream?streams='];
@@ -427,17 +429,21 @@
     const key = 'sox_model_' + S.symbol;
     const cached = gmGet(key, null);
     if (cached && !force && now() - cached.fetched < 6 * 3600 * 1000) { setModel(JSON.parse(cached.json), 'önbellek'); return; }
-    const url = S.modelUrl.replace('{SYMBOL}', S.symbol);
-    try {
-      const buf = await xhr(url, { binary: true, timeout: 60000 });
-      const txt = await gunzip(buf);
-      const m = JSON.parse(txt);
-      gmSet(key, { fetched: now(), json: txt });
-      setModel(m, 'indirildi');
-    } catch (e) {
-      if (cached) setModel(JSON.parse(cached.json), 'önbellek (indirme hatası: ' + e.message + ')');
-      else { st.model = null; st.modelInfo = 'Model indirilemedi: ' + e.message; }
+    // 1) Releases (günlük eğitimin yayını)  2) depodaki başlangıç modeli (Releases henüz yoksa)
+    const urls = [S.modelUrl.replace('{SYMBOL}', S.symbol)].concat(BOOT_URLS.map((u) => u.replace('{SYMBOL}', S.symbol)));
+    let lastErr = '';
+    for (const url of urls) {
+      try {
+        const buf = await xhr(url, { binary: true, timeout: 60000 });
+        const txt = await gunzip(buf);
+        const m = JSON.parse(txt);
+        gmSet(key, { fetched: now(), json: txt });
+        setModel(m, url === urls[0] ? 'indirildi' : 'depodaki başlangıç modeli');
+        return;
+      } catch (e) { lastErr = e.message; }
     }
+    if (cached) setModel(JSON.parse(cached.json), 'önbellek (indirme hatası: ' + lastErr + ')');
+    else { st.model = null; st.modelInfo = 'Model indirilemedi: ' + lastErr; }
   }
   function setModel(m, how) {
     if (m.symbol && m.symbol !== S.symbol) { st.model = null; st.modelInfo = `Bu sembol (${S.symbol}) için model yok`; return; }
