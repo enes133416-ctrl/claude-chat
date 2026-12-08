@@ -10,6 +10,7 @@
     symbol: 'SOXLBUSDT', futSymbol: 'SOXLUSDT', refSymbol: 'BTCUSDT',
     modelUrl: `https://github.com/${REPO}/releases/download/model-{SYMBOL}/model.json.gz`,
     alertProb: 0.6, sound: true, desktop: true, useWs: true,
+    bookLevels: 15, bookStep: 0.01, bookScale: 'lin',
   };
   const REST = 'https://data-api.binance.vision/api/v3';
   const FAPI = 'https://fapi.binance.com/fapi/v1';
@@ -45,6 +46,7 @@
     book: { bids: new Map(), asks: new Map(), lastUpdateId: 0, synced: false, buffer: [] },
     flow: [], trades: [], ws: null, wsHostIdx: 0, wsLast: 0, wsState: 'kapalı', lastPrice: NaN,
     alertedAt: 0, crossAlertedAt: 0, selH: 5, busy: false,
+    tape: [], tapeIds: new Set(), bookPrev: new Map(), bookFlash: new Map(),
   };
   const LOGKEY = () => 'sox_log_' + S.symbol;
 
@@ -279,6 +281,7 @@
         st.lastPrice = (Number(d.b) + Number(d.a)) / 2; checkCross(st.lastPrice);
       } else if (d.e === 'aggTrade') {
         st.trades.push({ t: now(), side: d.m ? 'bid' : 'ask', q: Number(d.p) * Number(d.q) }); st.lastPrice = Number(d.p);
+        pushTape({ a: d.a, T: d.T, p: d.p, q: d.q, m: d.m });
       } else if (d.e === 'depthUpdate') {
         if (!st.book.synced) { st.book.buffer.push(d); return; }
         applyDiff(d);
@@ -320,6 +323,7 @@
   let pollTimer = null;
   async function pollDepth() {
     clearTimeout(pollTimer);
+    try { (await xhr(`${REST}/aggTrades?symbol=${S.symbol}&limit=60`)).forEach(pushTape); } catch (e) { /* işlem şeridi bu tur atlanır */ }
     try {
       const snap = await xhr(`${REST}/depth?symbol=${S.symbol}&limit=500`);
       const B = st.book; const t = now();
@@ -336,6 +340,75 @@
     } catch (e) { st.wsState = 'derinlik alınamadı'; }
     pollTimer = setTimeout(pollDepth, 3000);
   }
+  // ---------------------------------------------------------------- işlem şeridi + derinlik merdiveni
+  function pushTape(t) {
+    const id = Number(t.a);
+    if (st.tapeIds.has(id)) return;
+    st.tapeIds.add(id);
+    st.tape.push({ id, t: Number(t.T), p: Number(t.p), q: Number(t.q), usd: Number(t.p) * Number(t.q), buy: !t.m });
+    if (st.tape.length > 300) { const old = st.tape.splice(0, st.tape.length - 300); for (const o of old) st.tapeIds.delete(o.id); }
+  }
+  function groupLevels(map, step, isBid) {
+    const g = new Map(); const k = Math.round(step * 100);
+    for (const [ps, q] of map) {
+      const c = Math.round(Number(ps) * 100);
+      const key = isBid ? Math.floor(c / k) * k : Math.ceil(c / k) * k;
+      g.set(key, (g.get(key) || 0) + q * Number(ps));
+    }
+    return [...g].sort((a, b) => (isBid ? b[0] - a[0] : a[0] - b[0]));     // en iyi fiyat önce
+  }
+  const kfmt = (usd) => (usd >= 1e6 ? (usd / 1e6).toFixed(2) + 'M' : usd >= 1e3 ? (usd / 1e3).toFixed(1) + 'k' : usd.toFixed(0));
+  function renderBook() {
+    const el = document.getElementById('soxbook'); if (!el) return;
+    const B = st.book;
+    if (!B.synced || !B.bids.size || !B.asks.size) { el.innerHTML = '<div class="mut">Emir defteri bekleniyor… (' + st.wsState + ')</div>'; return; }
+    const n = S.bookLevels, step = S.bookStep;
+    const bids = groupLevels(B.bids, step, true).slice(0, n);
+    const asks = groupLevels(B.asks, step, false).slice(0, n);
+    const all = bids.concat(asks).map((x) => x[1]);
+    const mx = Math.max(...all, 1);
+    const sorted = all.slice().sort((a, b) => a - b);
+    const med = sorted[Math.floor(sorted.length / 2)] || 0;
+    const bigThr = Math.max(2 * med, 5000);                 // "büyük emir" = tipik seviyenin 2 katı ve en az $5k
+    const w = (v) => Math.max(1.5, 100 * (S.bookScale === 'sqrt' ? Math.sqrt(v / mx) : v / mx));
+    const t = now(), prev = st.bookPrev, next = new Map();
+    const row = (side, key, usd, cum) => {
+      const id = side + key; next.set(id, usd);
+      const old = prev.get(id);
+      if (old !== undefined && Math.abs(usd - old) >= Math.max(300, 0.15 * old)) st.bookFlash.set(id, { t, d: usd - old });
+      const fl = st.bookFlash.get(id); const live = fl && t - fl.t < 2500;
+      const big = usd >= bigThr;
+      const price = (key / 100).toFixed(2);
+      const delta = live ? `<span class="${fl.d > 0 ? 'up' : 'dn'}" style="font-size:10px">${fl.d > 0 ? '+' : '−'}${kfmt(Math.abs(fl.d))}</span>` : '';
+      return `<div class="lv ${side}${big ? ' big' : ''}${live ? (fl.d > 0 ? ' fadd' : ' frem') : ''}" title="${side === 'b' ? 'ALIŞ' : 'SATIŞ'} ${price} · $${Math.round(usd).toLocaleString()} · ${(usd / (key / 100)).toFixed(2)} adet · kümülatif $${Math.round(cum).toLocaleString()}">
+        <span class="lp">${price}</span><span class="lb"><i class="cum" style="width:${Math.min(100, 100 * cum / (mx * n))}%"></i><i class="v" style="width:${w(usd)}%;opacity:${big ? 1 : (0.3 + 0.6 * usd / mx).toFixed(2)}"></i></span>
+        <span class="la">${big ? '◆ ' : ''}$${kfmt(usd)} ${delta}</span></div>`;
+    };
+    let h = '';
+    let cum = 0; const askRows = [];
+    for (const [k, v] of asks) { cum += v; askRows.push(row('a', k, v, cum)); }
+    h += askRows.reverse().join('');
+    const bb = bids[0][0] / 100, ba = asks[0][0] / 100, mid = (bb + ba) / 2;
+    const bs = bookStats();
+    h += `<div class="mid">${fmt(mid, 3)} · spread ${fmt(ba - bb)} (${fmt((ba - bb) / mid * 1e4, 1)} bps)${bs ? ` · denge <span class="${bs.imb05 > 0 ? 'up' : 'dn'}">${fmt(bs.imb05 * 100, 0)}%</span>` : ''}</div>`;
+    cum = 0;
+    for (const [k, v] of bids) { cum += v; h += row('b', k, v, cum); }
+    st.bookPrev = next;
+    for (const [id, f] of st.bookFlash) if (t - f.t > 4000) st.bookFlash.delete(id);
+    // gerçekleşen işlemler (piyasa alımı yeşil / satımı kırmızı), boy = tutar
+    const tape = st.tape.slice(-22).reverse();
+    const tmx = Math.max(...tape.map((x) => x.usd), 1000);
+    const bigT = (st.model && st.model.big_trade_usd) || 5000;
+    const m1 = st.tape.filter((x) => x.t >= t - 60000);
+    const bv = m1.filter((x) => x.buy).reduce((a, x) => a + x.usd, 0), sv = m1.filter((x) => !x.buy).reduce((a, x) => a + x.usd, 0);
+    let tp = `<div class="mut" style="margin:6px 0 2px">Son 1 dk piyasa alımı <span class="up">$${kfmt(bv)}</span> / satımı <span class="dn">$${kfmt(sv)}</span></div>
+      <div class="bar" style="height:8px"><div style="width:${100 * bv / Math.max(1, bv + sv)}%;background:#0ecb81"></div><div style="flex:1;background:#f6465d"></div></div>`;
+    tp += tape.map((x) => `<div class="lv ${x.buy ? 'b' : 'a'}${x.usd >= bigT ? ' big' : ''}" title="${x.buy ? 'PİYASA ALIMI' : 'PİYASA SATIMI'} ${x.p.toFixed(2)} · ${x.q} adet · $${Math.round(x.usd).toLocaleString()}">
+      <span class="lp">${new Date(x.t).toLocaleTimeString().slice(0, 8)}</span><span class="lb"><i class="v" style="width:${Math.max(1.5, 100 * Math.sqrt(x.usd / tmx))}%"></i></span>
+      <span class="la">${x.usd >= bigT ? '★ ' : ''}$${kfmt(x.usd)} @${x.p.toFixed(2)}</span></div>`).join('') || '<div class="mut">işlem bekleniyor…</div>';
+    el.innerHTML = `<div class="bkcols"><div>${h}</div><div>${tp}</div></div>`;
+  }
+
   function bookStats() {
     const B = st.book; if (!B.synced || !B.bids.size || !B.asks.size) return null;
     const bids = [...B.bids].map(([p, q]) => [Number(p), q]).sort((a, b) => b[0] - a[0]);
@@ -360,7 +433,7 @@
 
   // ---------------------------------------------------------------- arayüz
   const CSS = `
-  #soxp{position:fixed;z-index:2147483000;top:90px;right:16px;width:440px;background:#0f1216;color:#d7dbe0;border:1px solid #2b3139;
+  #soxp{position:fixed;z-index:2147483000;top:90px;right:16px;width:520px;background:#0f1216;color:#d7dbe0;border:1px solid #2b3139;
     border-radius:8px;font:12px/1.35 -apple-system,Segoe UI,Roboto,Arial,sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.5)}
   #soxp *{box-sizing:border-box}
   #soxp .hd{display:flex;align-items:center;gap:8px;padding:6px 8px;background:#181c22;border-bottom:1px solid #2b3139;cursor:move;border-radius:8px 8px 0 0}
@@ -382,6 +455,19 @@
   #soxp .set input,#soxp .set select{width:100%;background:#0b0e11;color:#d7dbe0;border:1px solid #2b3139;border-radius:4px;padding:3px}
   #soxp .set label{display:block;margin:4px 0 1px;color:#8a919a}
   #soxp.min .bd{display:none}
+  #soxp .bkctl{display:flex;gap:6px;align-items:center;color:#8a919a;font-size:11px;margin-bottom:4px}
+  #soxp .bkctl select{background:#0b0e11;color:#d7dbe0;border:1px solid #2b3139;border-radius:3px;font-size:11px}
+  #soxp .bkcols{display:grid;grid-template-columns:1.15fr 1fr;gap:8px}
+  #soxp .lv{display:grid;grid-template-columns:44px 1fr 86px;align-items:center;gap:4px;height:15px;font-size:11px;font-variant-numeric:tabular-nums}
+  #soxp .lv .lp{color:#b7bdc6} #soxp .lv.a .lp{color:#f6465d} #soxp .lv.b .lp{color:#0ecb81}
+  #soxp .lv .lb{position:relative;height:11px;background:#151a20;border-radius:2px;overflow:hidden}
+  #soxp .lv .lb i{position:absolute;left:0;top:0;bottom:0;border-radius:0 3px 3px 0}
+  #soxp .lv .lb i.cum{opacity:.18} #soxp .lv.b .lb i{background:#0ecb81} #soxp .lv.a .lb i{background:#f6465d}
+  #soxp .lv .lb i.v{opacity:.55} #soxp .lv.big .lb i.v{opacity:1;box-shadow:0 0 6px currentColor}
+  #soxp .lv.big .la{font-weight:700;color:#fff} #soxp .lv.big.b .lp,#soxp .lv.big.b .la{color:#5dffb5} #soxp .lv.big.a .lp,#soxp .lv.big.a .la{color:#ff8a98}
+  #soxp .lv .la{text-align:right;white-space:nowrap;overflow:hidden}
+  #soxp .lv.fadd{background:rgba(14,203,129,.15)} #soxp .lv.frem{background:rgba(246,70,93,.15)}
+  #soxp .mid{text-align:center;font-size:11px;color:#f0b90b;border-top:1px solid #2b3139;border-bottom:1px solid #2b3139;margin:2px 0;padding:1px 0}
   `;
   let root, body;
   function mount() {
@@ -400,6 +486,7 @@
     window.addEventListener('mouseup', () => { if (drag) gmSet('sox_pos', { top: root.style.top, left: root.style.left }); drag = null; });
     root.querySelector('#soxmin').onclick = () => { root.classList.toggle('min'); gmSet('sox_min', root.classList.contains('min')); };
     root.querySelector('#soxset').onclick = showSettings;
+    body.addEventListener('change', (e) => { const k = e.target.dataset && e.target.dataset.k; if (!k) return; S[k] = k === 'bookScale' ? e.target.value : Number(e.target.value); gmSet('sox_settings', S); renderBook(); });
     body.addEventListener('click', (e) => { const tr = e.target.closest('tr.row'); if (tr) { st.selH = Number(tr.dataset.h); render(); } });
   }
   function cls(label) { return label === 'YUKARI' ? 'up' : label === 'AŞAĞI' ? 'dn' : 'fl'; }
@@ -454,22 +541,23 @@
       }
     }
     const bs = bookStats();
-    if (bs) {
-      const wl = (arr) => arr.map(([p, q]) => `${fmt(p)} ($${Math.round(p * q / 1000)}k)`).join(', ') || '–';
-      h += `<div class="box"><h4>Emir defteri (canlı)</h4><div class="grid">
-        <div>Alış/Satış: ${fmt(bs.bb)} / ${fmt(bs.ba)}</div><div>Spread: ${fmt(bs.spread)} (${fmt(bs.spreadBps, 1)} bps)</div>
-        <div>Denge ±%0.5: <span class="${bs.imb05 > 0 ? 'up' : 'dn'}">${fmt(bs.imb05 * 100, 0)}%</span></div><div>Denge ±%1: <span class="${bs.imb1 > 0 ? 'up' : 'dn'}">${fmt(bs.imb1 * 100, 0)}%</span></div>
-        <div>Alış duvarı: ${wl(bs.wallsB)}</div><div>Satış duvarı: ${wl(bs.wallsA)}</div>
-        <div>10 sn eklenen: <span class="up">$${Math.round(bs.addB)}</span> / <span class="dn">$${Math.round(bs.addA)}</span></div>
-        <div>10 sn iptal~: <span class="up">$${Math.round(bs.canB)}</span> / <span class="dn">$${Math.round(bs.canA)}</span></div>
-      </div><div class="mut" style="font-size:10px">Defter verisi modele girmez (geçmişi yok); toplayıcı ile biriktirildiğinde eklenebilir.</div></div>`;
-    }
+    const wl = (arr) => arr.map(([p, q]) => `${fmt(p)} ($${kfmt(p * q)})`).join(', ') || '–';
+    h += `<div class="box"><h4>Emir defteri (canlı) — her fiyat seviyesi bir çubuk</h4>
+      <div class="bkctl">seviye <select data-k="bookLevels">${[10, 15, 20, 30].map((v) => `<option ${S.bookLevels === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
+      adım <select data-k="bookStep">${[0.01, 0.05, 0.1, 0.5].map((v) => `<option ${S.bookStep === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
+      ölçek <select data-k="bookScale"><option value="lin" ${S.bookScale === 'lin' ? 'selected' : ''}>doğrusal</option><option value="sqrt" ${S.bookScale === 'sqrt' ? 'selected' : ''}>karekök</option></select></div>
+      <div id="soxbook"></div>
+      ${bs ? `<div class="grid" style="margin-top:4px"><div>Büyük alış: ${wl(bs.wallsB)}</div><div>Büyük satış: ${wl(bs.wallsA)}</div>
+        <div>10 sn eklenen: <span class="up">$${kfmt(bs.addB)}</span> / <span class="dn">$${kfmt(bs.addA)}</span></div>
+        <div>10 sn iptal~: <span class="up">$${kfmt(bs.canB)}</span> / <span class="dn">$${kfmt(bs.canA)}</span></div></div>` : ''}
+      <div class="mut" style="font-size:10px">Yeşil = alış emirleri / piyasa alımları, kırmızı = satış. ◆ büyük emir (tipik seviyenin ≥2 katı, ≥$5k); büyük çubuk daha parlak, ★ büyük işlem. Çubuk boyu = USDT tutarı; açık zemin = kümülatif derinlik. Binance tek tek emirleri değil, fiyat seviyesindeki toplamı yayınlar.</div></div>`;
     h += '<canvas id="soxcv" width="840" height="240"></canvas>';
     const sc = scorecard();
     h += `<div class="box"><h4>Canlı karne (son 100 tahmin)</h4><table>${[1, 5, 10, 20].map((k) => `<tr><td>${k}dk</td><td>yön isabeti ${pct(sc[k].hit)} <span class="mut">(n=${sc[k].n})</span></td><td>aralık kapsama ${pct(sc[k].cov)} <span class="mut">(n=${sc[k].nall})</span></td><td class="mut">hata ${fmt(sc[k].err, 0)} bps</td></tr>`).join('')}</table>
       <div class="mut" style="font-size:10px">Yön isabeti yalnız sinyal verilen (yatay olmayan) tahminlerde; aralık = kötümser–iyimser bitiş fiyatı (hedef ~%80).</div></div>`;
     h += `<div class="mut" style="font-size:10px;margin-top:4px">Yatırım tavsiyesi değildir. Bu eklenti emir göndermez ve hesabınıza erişmez.</div>`;
     body.innerHTML = h;
+    renderBook();
     drawChart();
   }
   function drawChart() {
@@ -533,9 +621,11 @@
     await loadModel(false);
     render();
     await cycle(true);
+    try { (await xhr(`${REST}/aggTrades?symbol=${S.symbol}&limit=60`)).forEach(pushTape); } catch (e) { /* */ }
     scheduleMinute();
     connectWs();
     setInterval(render, 5000);
+    setInterval(renderBook, 500);
     setInterval(() => loadModel(false).then(() => { /* 6 saatte bir yeni model */ }), 30 * MIN);
     setInterval(() => { if (st.ws && st.wsState === 'bağlı' && now() - st.wsLast > 30000) { try { st.ws.close(); } catch (e) { /* */ } } }, 10000);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) cycle(false); });
